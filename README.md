@@ -8,11 +8,19 @@ dependencies.
 
 ## Installation
 
-Install a tagged version with uv, replacing the repository URL placeholder:
+Install from PyPI:
 
 ```sh
-uv add "digestore @ git+<PUBLIC_REPOSITORY_URL>@v0.2.0"
+pip install digestore
 ```
+
+or with uv:
+
+```sh
+uv add digestore
+```
+
+The source is at https://github.com/sync-dev-org/digestore.
 
 ## Usage
 
