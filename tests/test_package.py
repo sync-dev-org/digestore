@@ -24,10 +24,25 @@ def test_package_has_no_runtime_dependencies():
 @pytest.mark.req("SP-DIGESTORE-23")
 def test_public_api_exports_type_information():
     """The package exports typed storage classes and includes its typing marker."""
-    assert set(digestore.__all__) == {"Store", "PutResult", "NotFoundError"}
+    assert set(digestore.__all__) == {"Store", "PutResult", "NotFoundError", "DigestMismatchError"}
     assert files("digestore").joinpath("py.typed").is_file()
     assert get_type_hints(digestore.PutResult) == {"sha256": str, "size": int}
-    for name in ("__init__", "put", "open", "exists", "verify", "delete", "materialize"):
+    assert get_type_hints(digestore.DigestMismatchError.__init__) == {
+        "expected": str,
+        "actual": str,
+        "return": type(None),
+    }
+    for name in (
+        "__init__",
+        "put",
+        "open",
+        "exists",
+        "verify",
+        "delete",
+        "materialize",
+        "prune",
+        "keys",
+    ):
         method = getattr(digestore.Store, name)
         hints = get_type_hints(method)
         assert "return" in hints

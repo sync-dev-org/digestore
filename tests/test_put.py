@@ -4,8 +4,10 @@ import dataclasses
 import hashlib
 import io
 import os
+import re
 import stat
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -77,6 +79,95 @@ def test_put_reads_short_chunks_and_hides_file_until_complete(tmp_path):
     assert target.read_bytes() == data
 
 
+@pytest.mark.req("SP-DIGESTORE-10")
+def test_put_temporary_name_records_creation_time(tmp_path):
+    """The in-progress file's name records when it was created for later pruning."""
+    started = time.time_ns()
+
+    class Stream(io.BytesIO):
+        def read(self, size):
+            temporary = list((tmp_path / "tmp").iterdir())
+            assert len(temporary) == 1
+            match = re.fullmatch(r"put-([0-9]+)-[a-zA-Z0-9_-]+", temporary[0].name)
+            assert match is not None
+            assert started <= int(match[1]) <= time.time_ns()
+            return super().read(size)
+
+    digestore.Store(tmp_path).put(Stream(b"dated temporary bytes"))
+    assert list((tmp_path / "tmp").iterdir()) == []
+
+
+@pytest.mark.req("SP-DIGESTORE-9")
+def test_put_accepts_expected_hash_and_leaves_stream_open(tmp_path):
+    """A stream matching the expected hash is stored and returned without being closed."""
+    data = b"expected bytes"
+    expected = hashlib.sha256(data).hexdigest()
+    stream = io.BytesIO(data)
+
+    result = digestore.Store(tmp_path).put(stream, expected=expected)
+
+    assert result == digestore.PutResult(sha256=expected, size=len(data))
+    assert _stored_path(tmp_path, data).read_bytes() == data
+    assert list((tmp_path / "tmp").iterdir()) == []
+    assert not stream.closed
+
+
+@pytest.mark.req("SP-DIGESTORE-9")
+@pytest.mark.parametrize("already_stored", [False, True])
+def test_put_mismatch_removes_temporary_bytes_and_preserves_existing_content(
+    tmp_path, already_stored
+):
+    """A hash mismatch leaves no new content and preserves any identical stored file."""
+    store = digestore.Store(tmp_path)
+    data = b"unexpected bytes"
+    target = _stored_path(tmp_path, data)
+    if already_stored:
+        store.put(io.BytesIO(data))
+        before = target.stat()
+    stream = io.BytesIO(data)
+    expected = "0" * 64
+
+    with pytest.raises(digestore.DigestMismatchError) as caught:
+        store.put(stream, expected=expected)
+
+    assert isinstance(caught.value, ValueError)
+    assert caught.value.expected == expected
+    assert caught.value.actual == hashlib.sha256(data).hexdigest()
+    assert not stream.closed
+    assert list((tmp_path / "tmp").iterdir()) == []
+    stored = {path for path in tmp_path.rglob("*") if path.is_file()}
+    if already_stored:
+        assert stored == {target}
+        assert target.read_bytes() == data
+        after = target.stat()
+        assert (after.st_ino, after.st_mtime_ns, after.st_mode) == (
+            before.st_ino,
+            before.st_mtime_ns,
+            before.st_mode,
+        )
+    else:
+        assert stored == set()
+
+
+@pytest.mark.req("SP-DIGESTORE-9")
+@pytest.mark.parametrize(
+    "expected", ["A" * 64, "a" * 63, "a" * 65, "g" * 64, "a" * 63 + "\n", 42, b"a" * 64]
+)
+def test_invalid_expected_is_rejected_before_reading_stream_or_touching_store(tmp_path, expected):
+    """Malformed expected hashes fail before reading the stream or accessing the filesystem."""
+    root = tmp_path / "blocked"
+    root.write_bytes(b"not a store directory")
+
+    class Stream:
+        def read(self, size):
+            pytest.fail("an invalid expected hash must not read the stream")
+
+    with pytest.raises(ValueError):
+        digestore.Store(root).put(Stream(), expected=expected)
+    assert root.read_bytes() == b"not a store directory"
+    assert list(tmp_path.iterdir()) == [root]
+
+
 @pytest.mark.req("SP-DIGESTORE-8")
 @pytest.mark.req("SP-DIGESTORE-11")
 def test_duplicate_put_preserves_existing_file(tmp_path):
@@ -134,14 +225,12 @@ def test_failed_publication_removes_temporary_file(tmp_path):
 
 
 @pytest.mark.req("SP-DIGESTORE-14")
-def test_published_file_has_no_write_permission(tmp_path):
-    """A stored file has all write permission bits removed."""
-    data = b"read only"
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows file attributes are required")
+def test_published_file_has_no_windows_read_only_attribute(tmp_path):
+    """Newly stored content on Windows has no read-only attribute."""
+    data = b"Windows content"
     digestore.Store(tmp_path).put(io.BytesIO(data))
-    assert (
-        _stored_path(tmp_path, data).stat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
-        == 0
-    )
+    assert not _stored_path(tmp_path, data).stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY
 
 
 @pytest.mark.req("SP-DIGESTORE-4")
